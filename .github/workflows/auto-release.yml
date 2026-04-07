@@ -1,0 +1,229 @@
+name: Create Automated Release
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: "Pull request number that triggered the workflow"
+        required: true
+        type: number
+      pr_merged:
+        description: "Whether the PR was merged or not"
+        required: true
+        type: boolean
+    outputs:
+      new_tag:
+        description: "The newly created tag version"
+        value: ${{ jobs.create_release.outputs.new_tag }}
+
+permissions:
+  pull-requests: read
+  contents: write
+
+jobs:
+  create_release:
+    if: inputs.pr_merged == true
+    runs-on: ubuntu-latest
+    outputs:
+      new_tag: ${{ steps.determine_version.outputs.new_tag }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0  # Fetch all history and tags
+
+      - name: Fetch all tags
+        run: git fetch --tags
+
+      - name: Get the latest tag
+        id: get_latest_tag
+        run: |
+          # Exclude RC tags so version bumps are always based on the latest stable release
+          latest_tag=$(git tag --list 'v*' --sort=-v:refname | grep -v -F -- '-rc.' | head -n 1 || echo "")
+          echo "tag=$latest_tag" >> $GITHUB_OUTPUT
+
+      - name: Extract version numbers
+        id: extract_version
+        run: |
+          latest_tag=${{ steps.get_latest_tag.outputs.tag }}
+          if [ -z "$latest_tag" ]; then
+            echo "major=0" >> $GITHUB_OUTPUT
+            echo "minor=0" >> $GITHUB_OUTPUT
+            echo "patch=0" >> $GITHUB_OUTPUT
+          else
+            IFS='.' read -r -a version_parts <<< "${latest_tag#v}"
+            echo "major=${version_parts[0]}" >> $GITHUB_OUTPUT
+            echo "minor=${version_parts[1]}" >> $GITHUB_OUTPUT
+            echo "patch=${version_parts[2]}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Get pull request title and description
+        id: get_pr_info
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { data } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: ${{ inputs.pr_number }}
+            });
+            return JSON.stringify({ title: data.title, body: data.body || "" });
+          result-encoding: string
+
+      - name: Validate PR title format
+        id: validate_pr_title
+        env:
+          PR_INFO: ${{ steps.get_pr_info.outputs.result }}
+        run: |
+          pr_title=$(echo "$PR_INFO" | jq -r '.title')
+          
+          echo "Checking PR title: '$pr_title'"
+          
+          if [[ "$pr_title" == patch:* ]] || [[ "$pr_title" == minor:* ]] || [[ "$pr_title" == major:* ]] || \
+             [[ "$pr_title" == rc-patch:* ]] || [[ "$pr_title" == rc-minor:* ]] || [[ "$pr_title" == rc-major:* ]]; then
+            echo "PR title format is valid: $pr_title"
+            echo "is_valid=true" >> $GITHUB_OUTPUT
+          else
+            echo "::error::Invalid PR title format: '$pr_title'. PR title must start with one of: 'patch:', 'minor:', 'major:', 'rc-patch:', 'rc-minor:', or 'rc-major:'"
+            echo "Examples of valid PR titles:"
+            echo "  - patch: Fix a bug in subnet creation"
+            echo "  - minor: Add support for NAT gateway"
+            echo "  - major: Complete redesign of network architecture"
+            echo "  - rc-patch: Fix a bug in subnet creation (release candidate)"
+            echo "  - rc-minor: Add support for NAT gateway (release candidate)"
+            echo "  - rc-major: Complete redesign of network architecture (release candidate)"
+            echo "is_valid=false" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+      - name: Determine new version
+        id: determine_version
+        if: steps.validate_pr_title.outputs.is_valid == 'true'
+        env:
+          PR_INFO: ${{ steps.get_pr_info.outputs.result }}
+        run: |
+          pr_title=$(echo "$PR_INFO" | jq -r '.title')
+          major=${{ steps.extract_version.outputs.major }}
+          minor=${{ steps.extract_version.outputs.minor }}
+          patch=${{ steps.extract_version.outputs.patch }}
+
+          # Detect RC mode and normalise the bump type
+          is_rc=false
+          case "$pr_title" in
+            rc-patch:*) is_rc=true; bump_type="patch" ;;
+            rc-minor:*) is_rc=true; bump_type="minor" ;;
+            rc-major:*) is_rc=true; bump_type="major" ;;
+            patch:*)    bump_type="patch" ;;
+            minor:*)    bump_type="minor" ;;
+            major:*)    bump_type="major" ;;
+          esac
+
+          if [ "$major" -eq 0 ] && [ "$minor" -eq 0 ] && [ "$patch" -eq 0 ]; then
+            # No stable tags exist; determine the initial base version
+            case "$bump_type" in
+              patch) new_base="v0.0.1" ;;
+              minor) new_base="v0.1.0" ;;
+              major) new_base="v1.0.0" ;;
+            esac
+          else
+            # Increment the appropriate version component
+            case "$bump_type" in
+              patch)
+                patch=$((patch + 1))
+                ;;
+              minor)
+                minor=$((minor + 1))
+                patch=0
+                ;;
+              major)
+                major=$((major + 1))
+                minor=0
+                patch=0
+                ;;
+            esac
+            new_base="v$major.$minor.$patch"
+          fi
+
+          if [ "$is_rc" = "true" ]; then
+            # Find the highest existing RC for this base version and increment
+            latest_rc=$(git tag --list "${new_base}-rc.*" --sort=-v:refname | head -n 1)
+            if [ -n "$latest_rc" ]; then
+              rc_num=$(echo "$latest_rc" | sed 's/.*-rc\.//')
+              rc_num=$((rc_num + 1))
+            else
+              rc_num=1
+            fi
+            new_tag="${new_base}-rc.${rc_num}"
+          else
+            new_tag="$new_base"
+            # Check if the tag already exists and increment the patch version if necessary
+            while git rev-parse "$new_tag" >/dev/null 2>&1; do
+              IFS='.' read -r -a version_parts <<< "${new_tag#v}"
+              major=${version_parts[0]}
+              minor=${version_parts[1]}
+              patch=${version_parts[2]}
+              patch=$((patch + 1))
+              new_tag="v$major.$minor.$patch"
+            done
+          fi
+
+          echo "new_tag=$new_tag" >> $GITHUB_OUTPUT
+
+      - name: Create new tag
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          new_tag=${{ steps.determine_version.outputs.new_tag }}
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
+          git tag $new_tag
+          git push origin $new_tag
+
+      - name: Escape JSON strings
+        id: escape_json
+        env:
+          PR_INFO: ${{ steps.get_pr_info.outputs.result }}
+        run: |
+          pr_info=$(echo "$PR_INFO" | jq @json)
+          echo "pr_info=$pr_info" >> $GITHUB_OUTPUT
+
+      - name: Create or Update GitHub release
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const newTag = '${{ steps.determine_version.outputs.new_tag }}';
+            const prInfo = JSON.parse(${{ steps.escape_json.outputs.pr_info }});
+            const isPrerelease = newTag.includes('-rc.');
+
+            // Check if the release notes for the new tag already exist
+            const existingRelease = await github.rest.repos.getReleaseByTag({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag: newTag
+            }).catch(() => null);
+
+            if (existingRelease) {
+              // Update the existing release with new PR info
+              await github.rest.repos.updateRelease({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                release_id: existingRelease.data.id,
+                body: `${prInfo.body}`,
+                prerelease: isPrerelease
+              });
+            } else {
+              // Create a new release
+              await github.rest.repos.createRelease({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                tag_name: newTag,
+                name: newTag,
+                body: `${prInfo.body}`,
+                draft: false,
+                prerelease: isPrerelease
+              });
+            }
+          result-encoding: string
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
